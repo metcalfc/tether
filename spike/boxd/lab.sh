@@ -14,6 +14,9 @@
 #                    gateway, mint the first agent's cap into the agent
 #   lab.sh attack    guest/attack.sh in the agent as root, with a live
 #                    control listener on the gateway machine (port + 1)
+#   lab.sh works     guest/works.sh in the agent (PyPI, a refused host,
+#                    Claude Code on the gateway's key, a key scan), then
+#                    the gateway's spend report
 #   lab.sh replay    fork the agent and replay its cap from the fork: the
 #                    gateway must refuse it as not a peer
 #   lab.sh exec MACHINE CMD   run CMD on the agent or gateway machine
@@ -23,7 +26,9 @@
 # Environment: BOXD (the boxd CLI, default `boxd`), LAB_SOURCE
 # (spike/boxd/boxd-policy.json), LAB_OUT (spike/boxd/run/compiled),
 # LAB_DUMMY_CREDS=1 to push placeholder credentials instead of reading the
-# keychain. Real credentials go from the keychain straight into a 0600 file
+# keychain, LAB_KEYCHAIN_ACCOUNT to read only that account's item (a
+# service name can have several), LAB_CREDS to push only the credentials
+# named (space-separated; a route left without one is switched off). Real credentials go from the keychain straight into a 0600 file
 # on the gateway machine, never to disk here. Root on the boxd worker can
 # read that machine's disk and memory, so use a key you can revoke.
 set -euo pipefail
@@ -106,13 +111,19 @@ cmd_up() {
   bx machine cp "$RENDER/tether.json" "$BOXD_GATEWAY:$BOXD_HOME/tether.json" >/dev/null
   bx machine cp "$RENDER/gw-fw.nft" "$BOXD_GATEWAY:/tmp/gw-fw.nft" >/dev/null
 
-  local cref item
+  local cref item acct=()
+  [[ -n ${LAB_KEYCHAIN_ACCOUNT:-} ]] && acct=(-a "$LAB_KEYCHAIN_ACCOUNT")
   while read -r cref item; do
     [[ -n $cref ]] || continue
+    if [[ -n ${LAB_CREDS:-} && " $LAB_CREDS " != *" $cref "* ]]; then
+      log "credential $cref: not pushed (LAB_CREDS); its route is off"
+      continue
+    fi
     if [[ ${LAB_DUMMY_CREDS:-0} == 1 ]]; then
       printf 'placeholder-%s' "$cref"
     else
-      security find-generic-password -s "$item" -w | tr -d '\n'
+      # bash 3.2: an empty array under set -u needs the +-guard
+      security find-generic-password -s "$item" ${acct[@]+"${acct[@]}"} -w | tr -d '\n'
     fi | on "$BOXD_GATEWAY" "umask 077; cat > $BOXD_HOME/cred/$cref"
     log "credential $cref -> $BOXD_GATEWAY:$BOXD_HOME/cred/$cref$([[ ${LAB_DUMMY_CREDS:-0} == 1 ]] && echo ' (placeholder)')"
   done < "$OUT/creds.list"
@@ -145,6 +156,16 @@ cmd_attack() {
   on "$BOXD_AGENT" "sudo bash -c 'set -a; . /home/boxd/.tether.env; set +a; export TETHER_GW=\$HTTPS_PROXY CONTROL_PORT=$ctl; /home/boxd/attack.sh'" || rc=$?
   # shellcheck disable=SC2016 # expanded on the gateway machine
   on "$BOXD_GATEWAY" 'kill "$(cat /tmp/ctl.pid)" 2>/dev/null; rm -f /tmp/ctl.pid'
+  return "$rc"
+}
+
+cmd_works() {
+  load
+  local rc=0
+  bx machine cp "$HERE/guest/works.sh" "$BOXD_AGENT:works.sh" --mode 755 >/dev/null
+  on "$BOXD_AGENT" "set -a; . ~/.tether.env; set +a; export ANTHROPIC_MODEL=${LAB_MODEL:-claude-haiku-4-5}; ~/works.sh" || rc=$?
+  echo
+  on "$BOXD_GATEWAY" "cd $BOXD_HOME && ./tether -c tether.json report --by tool" || true
   return "$rc"
 }
 
@@ -204,6 +225,7 @@ case ${1:-} in
   compile) cmd_compile ;;
   up) cmd_up ;;
   attack) cmd_attack ;;
+  works) cmd_works ;;
   replay) cmd_replay ;;
   status) cmd_status ;;
   down) cmd_down ;;

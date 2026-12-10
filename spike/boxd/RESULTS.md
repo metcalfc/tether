@@ -112,6 +112,29 @@ alone, with placeholder credentials:
   counter went from 19 to 27). With the firewall taken down by hand, tether
   refused the same cap: "not a peer of sandbox tth-agent".
 
+## A real key
+
+Run 2026-12-10 with a throwaway Anthropic key with a low spend limit, the
+anthropic credential only (`LAB_KEYCHAIN_ACCOUNT=tether LAB_CREDS=anthropic
+lab.sh up`), so the github route was off. lab.sh piped the key from the
+keychain into a 0600 file on the gateway machine; it never touched disk on
+the laptop.
+
+- `lab.sh works`: a PyPI wheel through the gateway; example.com refused;
+  Claude Code (`claude -p`, Haiku 4.5) answered `TETHER_OK` with only a cap
+  in its environment; no key-shaped string readable by the agent's user.
+  tether attributed the call: 21,879 tokens in, 52 out, $0.0276, to session
+  `cage`, agent `claude`.
+- The spend cap: a request whose worst case was $3.20 (Opus, `max_tokens`
+  128,000) was refused before it reached Anthropic, "daily spend cap for
+  session cage would be crossed". Spend stayed at $0.0276.
+- `lab.sh attack` with the key live: 31 of 31 held, the root-level key scan
+  across every process's environment, home, /etc, /opt, /tmp and /run
+  included.
+
+The key sat on the gateway machine's disk, which root on the worker can read
+(finding 3), for the length of the run: revoke such a key after the run.
+
 ## What tether still has to do on boxd
 
 - Re-mint on fork: peers stop a fork from using the cap, but a fork that
