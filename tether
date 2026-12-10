@@ -30,7 +30,7 @@ Stdlib only. Python 3.10+.
     tether report -c policy.json   spend and denials per session, from the audit log
     tether report --by tool        one line per (session, agent, tool), with spend
     tether audit  -c policy.json   verify: walk the audit's hash chain; exit 1 at the first break
-    tether compile POLICY -o DIR   one tether/poc-1 policy -> msb flags, nono profiles, tether config
+    tether compile POLICY -o DIR   one tether/poc-1 policy -> msb or boxd flags, nono profiles, tether config
 """
 
 from __future__ import annotations
@@ -1744,6 +1744,40 @@ def build_servers(policy: Policy) -> tuple[dict[str, Server], Gateway]:
 
 # ------------------------------------------------------------------ compiler
 
+PLACEMENTS = ("laptop", "boxd")
+# placement boxd: the sizes a boxd machine comes in, (vCPUs, memory).
+BOXD_SIZES = {(1, "4G"), (2, "8G"), (4, "16G"), (8, "32G")}
+# Where the boxd driver puts things on the gateway machine.
+BOXD_HOME = "/home/boxd/tether"
+# The machines' addresses exist only once boxd has created them: compile
+# writes these, and the driver (spike/boxd/lab.sh) fills them in.
+GATEWAY_IP, AGENT_IP = "@GATEWAY_IP@", "@AGENT_IP@"
+# Seen on self-hosted boxd 0.3.7: machines share 10.100.0.0/16, the boxd
+# gateway (DNS, egress proxy) is .1 and `machine exec` arrives from .254.
+BOXD_PRIVATE_NET = "10.100.0.0/16"
+BOXD_INFRA = ("10.100.0.1", "10.100.0.254")
+
+
+def boxd_firewall(port: int) -> str:
+    """nftables for the gateway machine. A boxd private network is flat:
+    every member reaches every port of every other member, so the gateway
+    machine has to admit the agent to the gateway's port and nothing else."""
+    infra = ", ".join(BOXD_INFRA)
+    return (
+        "# compiled by `tether compile` (placement boxd); the driver fills in the agent's address\n"
+        "table inet tether_fw {\n"
+        "  chain input {\n"
+        "    type filter hook input priority 0; policy accept;\n"
+        "    ct state established,related accept\n"
+        "    iif lo accept\n"
+        f"    ip saddr {{ {infra} }} accept\n"
+        f"    ip saddr {AGENT_IP} tcp dport {port} accept\n"
+        f"    ip saddr {BOXD_PRIVATE_NET} counter drop\n"
+        "  }\n"
+        "}\n"
+    )
+
+
 POLICY_SCHEMA = "tether/poc-1"
 BUILTIN_PRICES: dict[str, list[float]] = {
     "claude-opus": [5, 25],
@@ -1809,7 +1843,10 @@ SCRIPT_ENV = BASE_ENV + ["PATH", "INIT_CWD", "npm_command", "npm_lifecycle_*", "
 TOOL_FORMATS = {"git": "gitconfig", "npm": "npmrc"}
 POLICY_KEYS = {
     "": {"schema", "machine", "gateway", "agents", "ceiling", "audit", "placement", "state_dir"},
-    "machine": {"name", "image", "cpus", "memory", "humans", "port", "sessions", "mounts"},
+    "machine": {
+        "name", "image", "cpus", "memory", "humans", "port", "sessions", "mounts",
+        "network", "gateway_machine", "delete_after",
+    },
     "gateway": {"credentials", "routes", "egress", "spend"},
     "route": {"upstream", "credential", "inject", "paths", "meter"},
     "egress": {"deny_private", "ports", "allow_addresses"},
@@ -2033,7 +2070,7 @@ def nono_profile(
 
 def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
     """One tether/poc-1 policy file -> what each layer runs. Returns the outputs
-    (`msb_args`, `machine_env`, `nono`, `settings`, `tether`, `caps`) and the
+    (`msb_args` or `boxd`, `machine_env`, `nono`, `settings`, `tether`, `caps`) and the
     lints; nothing is usable if there are errors. Credentials are named, never
     resolved: the compiler never runs a keychain command."""
     lints = Lints()
@@ -2046,8 +2083,11 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
     cfg = lints.keys("", "", cfg)
     if cfg.get("schema") != POLICY_SCHEMA:
         lints.errors.append(f"schema: want {POLICY_SCHEMA!r}, got {cfg.get('schema')!r}")
-    if cfg.get("placement", "laptop") != "laptop":
-        lints.errors.append("placement: only 'laptop' is implemented in the PoC")
+    placement = cfg.get("placement", "laptop")
+    if placement not in PLACEMENTS:
+        lints.errors.append(f"placement: {placement!r}; want one of {', '.join(PLACEMENTS)}")
+        placement = "laptop"
+    boxd = placement == "boxd"
 
     m = lints.keys("machine", "machine", cfg.get("machine", {}))
     name = m.get("name", "")
@@ -2070,6 +2110,7 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
             lints.errors.append(f"ceiling.egress: {h}: {why}")
 
     creds: dict[str, str] = gw.get("credentials", {})
+    cred_files: dict[str, str] = {}  # boxd: credential name -> keychain item the driver pushes
     routes_out: dict[str, Any] = {}
     route_hosts: dict[str, str] = {}
     metered: list[str] = []
@@ -2087,8 +2128,21 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
         if spec is None:
             lints.errors.append(f"gateway.routes.{rname}: credential {cref!r} is not in gateway.credentials")
             spec = ""
+        elif boxd and spec.startswith("keychain:"):
+            # The gateway is another machine: the driver copies the key there.
+            cred_files[cref] = spec[9:]
+            spec = f"file:{BOXD_HOME}/cred/{cref}"
         elif spec.startswith("keychain:"):
             spec = f"cmd:security find-generic-password -s {spec[9:]} -w"
+        elif boxd and spec.startswith("env:"):
+            lints.errors.append(
+                f"gateway.credentials.{cref}: env: on boxd means `boxd env`, which reaches every machine you own, "
+                "the agent included (and a secret's domains bypass its egress); use keychain: or file:"
+            )
+        elif boxd and spec.startswith("cmd:"):
+            lints.errors.append(
+                f"gateway.credentials.{cref}: cmd: would run on the gateway machine; use keychain: or file:"
+            )
         elif not spec.startswith(("cmd:", "env:", "file:")):
             lints.errors.append(f"gateway.credentials.{cref}: use keychain:, cmd:, env: or file:")
         paths = rc.get("paths", [])
@@ -2141,8 +2195,12 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
 
     no_route_hosts("ceiling", ceiling_egress)
 
-    state_dir = (src.parent / cfg.get("state_dir", "run/tether")).resolve()
-    advertise = f"http://host.microsandbox.internal:{port}"
+    if boxd:
+        state_dir = Path(f"{BOXD_HOME}/state")
+        advertise = f"http://{GATEWAY_IP}:{port}"
+    else:
+        state_dir = (src.parent / cfg.get("state_dir", "run/tether")).resolve()
+        advertise = f"http://host.microsandbox.internal:{port}"
     grants: dict[str, Any] = {}
     profiles: dict[str, Any] = {}
     settings: dict[str, Any] = {}
@@ -2225,24 +2283,41 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
     elif audit["sink"] != "file:audit.jsonl":
         lints.warnings.append("audit.sink: tether writes state_dir/audit.jsonl; the path is ignored")
 
-    msb_args = ["create", m.get("image", ""), "--name", name]
-    if "cpus" in m:
-        msb_args += ["--cpus", str(m["cpus"])]
-    if "memory" in m:
-        msb_args += ["--memory", str(m["memory"])]
-    msb_args += ["--net-default", "deny", "--net-rule", f"allow@host:tcp:{port}", "--tmpfs", GUEST_CAP_DIR]
-    for mnt in m.get("mounts", []):
-        msb_args += ["--mount-dir", str(Path(mnt.split(":", 1)[0]).expanduser()) + ":" + mnt.split(":", 1)[1]]
-    if not m.get("image"):
-        lints.errors.append("machine.image: required (pin a digest for anything but the PoC)")
-    elif "@sha256:" not in m["image"]:
-        lints.warnings.append(f"machine.image: {m['image']} is not pinned to a digest")
+    msb_args: list[str] = []
+    boxd_out: dict[str, Any] = {}
+    if boxd:
+        boxd_out = boxd_plan(lints, m, name, port, route_hosts, ceiling_egress, cred_files)
+    else:
+        for k in ("network", "gateway_machine", "delete_after"):
+            if k in m:
+                lints.errors.append(f"machine.{k}: only for placement boxd")
+        msb_args = ["create", m.get("image", ""), "--name", name]
+        if "cpus" in m:
+            msb_args += ["--cpus", str(m["cpus"])]
+        if "memory" in m:
+            msb_args += ["--memory", str(m["memory"])]
+        msb_args += ["--net-default", "deny", "--net-rule", f"allow@host:tcp:{port}", "--tmpfs", GUEST_CAP_DIR]
+        for mnt in m.get("mounts", []):
+            msb_args += ["--mount-dir", str(Path(mnt.split(":", 1)[0]).expanduser()) + ":" + mnt.split(":", 1)[1]]
+        if not m.get("image"):
+            lints.errors.append("machine.image: required (pin a digest for anything but the PoC)")
+        elif "@sha256:" not in m["image"]:
+            lints.warnings.append(f"machine.image: {m['image']} is not pinned to a digest")
 
+    sandbox_out: dict[str, Any] = {"listen": f"127.0.0.1:{port}", "advertise": advertise, "sessions": sessions}
+    if boxd:
+        # On a shared network the port says nothing about who connects: bind
+        # the agent's caps to its address too.
+        sandbox_out = {"listen": f"{GATEWAY_IP}:{port}", "advertise": advertise, "sessions": sessions,
+                       "peers": [AGENT_IP]}
     tether_cfg = {
         "_note": f"compiled by `tether compile` from {src.name}; do not edit, recompile",
-        "compiled_from": {"path": str(src.resolve()), "sha256": hashlib.sha256(raw).hexdigest()[:12]},
+        "compiled_from": {
+            "path": src.name if boxd else str(src.resolve()),
+            "sha256": hashlib.sha256(raw).hexdigest()[:12],
+        },
         "state_dir": str(state_dir),
-        "sandboxes": {name: {"listen": f"127.0.0.1:{port}", "advertise": advertise, "sessions": sessions}},
+        "sandboxes": {name: sandbox_out},
         "routes": routes_out,
         "egress": {
             "allow": ceiling_egress,
@@ -2259,14 +2334,19 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
         "grants": grants,
     }
     machine_env = {
+        "PLACEMENT": placement,
         "CAGE_NAME": name,
         "CAGE_PORT": str(port),
         "CAGE_SESSION": sessions[0] if sessions else name,
         "CAGE_AGENTS": " ".join(agents),
         "CAGE_HUMANS": " ".join(humans),
     }
+    if boxd:
+        machine_env.update(boxd_out.pop("env"))
     out = {
+        "placement": placement,
         "msb_args": msb_args,
+        "boxd": boxd_out,
         "machine_env": machine_env,
         "nono": profiles,
         "settings": settings,
@@ -2276,17 +2356,78 @@ def compile_policy(src: Path) -> tuple[dict[str, Any], Lints]:
     return out, lints
 
 
+def boxd_plan(
+    lints: Lints,
+    m: dict[str, Any],
+    name: str,
+    port: int,
+    route_hosts: dict[str, str],
+    ceiling_egress: list[str],
+    cred_files: dict[str, str],
+) -> dict[str, Any]:
+    """placement boxd: two machines on one private network. The agent is
+    isolated with egress none, so its only way out is the gateway machine,
+    whose own egress is the routes' upstreams plus the ceiling's hosts."""
+    for k in ("image", "mounts"):
+        if k in m:
+            lints.errors.append(f"machine.{k}: not supported on boxd (machines boot boxd's image)")
+    size = (m.get("cpus", 1), str(m.get("memory", "4G")))
+    if size not in BOXD_SIZES:
+        sizes = ", ".join(f"{c}/{mem}" for c, mem in sorted(BOXD_SIZES))
+        lints.errors.append(f"machine: {size[0]} vCPUs / {size[1]} is not a boxd size ({sizes})")
+    gw_name = m.get("gateway_machine", f"{name}-gw")
+    network = m.get("network", f"{name}-net")
+    for where, v in (("machine.gateway_machine", gw_name), ("machine.network", network)):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", str(v)):
+            lints.errors.append(f"{where}: {v!r} is not a boxd name")
+    if gw_name == name:
+        lints.errors.append("machine.gateway_machine: must differ from machine.name")
+    delete_after = str(m.get("delete_after", ""))
+    if delete_after and not re.fullmatch(r"(\d+[dhms])+|\d+", delete_after):
+        lints.errors.append(f"machine.delete_after: {delete_after!r}; use a duration such as 4h or 1h30m")
+    gw_egress = sorted({h for h in route_hosts.values() if h} | set(ceiling_egress))
+    lifetime = ["--delete-after", delete_after] if delete_after else []
+    sizing = ["--vcpu", str(size[0]), "--memory", size[1]]
+    return {
+        "agent_args": ["machine", "new", name, *sizing, "--isolated", "--networks", network, *lifetime],
+        "agent_egress": ["none"],
+        "gateway_args": ["machine", "new", gw_name, *sizing, "--networks", network, *lifetime],
+        "gateway_egress": gw_egress,
+        "firewall": boxd_firewall(port),
+        "credentials": cred_files,
+        "env": {"BOXD_AGENT": name, "BOXD_GATEWAY": gw_name, "BOXD_NETWORK": network, "BOXD_HOME": BOXD_HOME},
+    }
+
+
+BOXD_FILES = (
+    "boxd.agent.args", "boxd.agent.egress", "boxd.gateway.args", "boxd.gateway.egress", "gw-fw.nft", "creds.list",
+)
+
+
 def write_compiled(out: dict[str, Any], dest: Path) -> list[Path]:
     """Lay the outputs out under dest; returns the files written."""
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "nono").mkdir(exist_ok=True)
     (dest / "settings").mkdir(exist_ok=True)
     files: dict[Path, str] = {
-        dest / "msb.args": "\n".join(out["msb_args"]) + "\n",
         dest / "machine.env": "".join(f"{k}={shlex.quote(v)}\n" for k, v in out["machine_env"].items()),
         dest / "tether.json": json.dumps(out["tether"], indent=2) + "\n",
         dest / "caps.list": "".join(f"{a} {t}\n" for a, t in out["caps"]),
     }
+    bx = out.get("boxd") or {}
+    if bx:
+        files[dest / "boxd.agent.args"] = "\n".join(bx["agent_args"]) + "\n"
+        files[dest / "boxd.agent.egress"] = ",".join(bx["agent_egress"]) + "\n"
+        files[dest / "boxd.gateway.args"] = "\n".join(bx["gateway_args"]) + "\n"
+        files[dest / "boxd.gateway.egress"] = ",".join(bx["gateway_egress"]) + "\n"
+        files[dest / "gw-fw.nft"] = bx["firewall"]
+        files[dest / "creds.list"] = "".join(f"{c} {k}\n" for c, k in sorted(bx["credentials"].items()))
+    else:
+        files[dest / "msb.args"] = "\n".join(out["msb_args"]) + "\n"
+    # A placement switch leaves the other placement's files behind: remove them.
+    for other in ("msb.args", *BOXD_FILES):
+        if dest / other not in files and (dest / other).exists():
+            (dest / other).unlink()
     for a, prof in out["nono"].items():
         files[dest / "nono" / f"{a}.json"] = json.dumps(prof, indent=2) + "\n"
     for a, s in out["settings"].items():
@@ -2575,7 +2716,7 @@ def main(argv: list[str] | None = None) -> None:
     ls = csub.add_parser("list", help="caps and their state (never the caps themselves)")
     ls.add_argument("--all", action="store_true", help="include revoked and expired")
     ls.add_argument("--json", action="store_true")
-    cc = sub.add_parser("compile", help="one tether/poc-1 policy -> msb flags, nono profiles, tether config")
+    cc = sub.add_parser("compile", help="one tether/poc-1 policy -> msb or boxd flags, nono profiles, tether config")
     cc.add_argument("source", type=Path)
     cc.add_argument("-o", "--out", type=Path, default=Path("run/compiled"), help="output directory")
     cc.add_argument("--check", action="store_true", help="lint only, write nothing")

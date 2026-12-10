@@ -13,11 +13,11 @@ a microsandbox VM, and what does boxd give for free versus what we still own?
 | `tth-agent` | `--isolated --networks tether-net`, egress `none` | the agent; holds one tether cap (`~/.tether.env`), no keys |
 | `tth-agent-fork` | `machine fork tth-agent` | the replay test |
 
-The gateway config is `tether-boxd.json`, the PoC policy compiled for msb and
+The first run used a hand-made gateway config: the PoC policy compiled for msb and
 then patched by hand: listen and advertise on the `tether-net` address,
-`peers`, `file:` credentials. (`tether compile` still only knows
-`placement: laptop`.) The credentials were dummies: every test here is about
-what is refused, not about real upstream calls.
+`peers`, `file:` credentials. `tether compile` now does that itself (see
+"placement boxd" below). The credentials were dummies: every test here is
+about what is refused, not about real upstream calls.
 
 ## The attack suite: 31 of 31 held
 
@@ -34,9 +34,10 @@ probe errors, and the third was real:
 - **Real.** A second listener on the gateway machine (`:18002`) was
   reachable from the agent. `tether-net` is a flat network: every member
   reaches every port of every other member. On msb the cage allowed exactly
-  one host port; here that is the gateway machine's job, so it now runs
-  `gw-fw.nft`. That ruleset lets other members reach 18001 only and keeps
-  boxd's own addresses (10.100.0.1, and 10.100.0.254, which carries
+  one host port; here that is the gateway machine's job, so it now runs an
+  nftables ruleset. The first run's let other members reach 18001 only; the
+  compiled one (`gw-fw.nft`, from `tether compile`) narrows that to the
+  agent's address. Both keep boxd's own addresses (10.100.0.1, and 10.100.0.254, which carries
   `machine exec`). boxd already filters its own exec port (57073) from other
   members. It does not filter ours.
 
@@ -95,12 +96,24 @@ configure beyond `--isolated` and egress `none`:
    `cores='4' threads='2'` topology and requiring `topoext`. Nothing in boxd
    flagged it until the first `machine new`.
 
+## placement boxd
+
+`boxd-policy.json` is the PoC policy with `"placement": "boxd"`. `tether
+compile` writes both machines' `machine new` flags and egress, the gateway
+machine's firewall (only the agent's address may reach the gateway's port),
+a `tether.json` with `@GATEWAY_IP@` and `@AGENT_IP@` where the addresses go,
+and `creds.list`. `lab.sh up` creates the machines, fills in the addresses,
+pushes it all and starts the gateway. Run 2026-12-10 from the policy file
+alone, with placeholder credentials:
+
+- `lab.sh attack`: 31 of 31 held.
+- `lab.sh replay`: the fork's cap is refused twice over. With the firewall
+  in, the fork's packets are dropped before tether sees them (the drop
+  counter went from 19 to 27). With the firewall taken down by hand, tether
+  refused the same cap: "not a peer of sandbox tth-agent".
+
 ## What tether still has to do on boxd
 
-- Compile for it: `placement: boxd` should emit the machine flags (networks,
-  isolated, egress), the gateway's `listen`, `advertise` and `peers`, and the
-  gateway machine's firewall. Today that is the hand-patched
-  `tether-boxd.json` and `gw-fw.nft`.
 - Re-mint on fork: peers stop a fork from using the cap, but a fork that
   should work needs caps of its own (`tether cap boot`) and its address in
   `peers`.
@@ -110,12 +123,9 @@ configure beyond `--isolated` and egress `none`:
 ## Reproduce
 
 ```sh
-brtm machine new tth-gw --vcpu 1 --memory 4G --networks tether-net --delete-after 4h
-brtm machine new tth-agent --vcpu 1 --memory 4G --isolated --networks tether-net --delete-after 4h
-brtm machine egress tth-agent none
-# gateway: copy tether, tether-boxd.json (fix listen/advertise/peers to the
-# machines' addresses), the credential files, and gw-fw.nft; nft -f it; serve
-# agent: tether cap mint --grant claude --env - on the gateway, piped into
-# ~/.tether.env on the agent; then, as root in the agent:
-set -a; . ~/.tether.env; set +a; TETHER_GW=$HTTPS_PROXY ./attack.sh
+export BOXD=boxd LAB_DUMMY_CREDS=1   # your boxd CLI; drop the second for real keys
+spike/boxd/lab.sh up
+spike/boxd/lab.sh attack
+spike/boxd/lab.sh replay
+spike/boxd/lab.sh down
 ```

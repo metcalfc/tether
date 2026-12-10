@@ -61,6 +61,14 @@ credentials, each agent and each of its tools, and a ceiling.
 Credentials take `keychain:NAME`, `env:NAME`, `file:PATH` or `cmd:<shell>`. A
 route whose credential doesn't resolve is switched off, not left open.
 
+`"placement": "boxd"` (`spike/boxd/boxd-policy.json`) compiles the same policy
+for self-hosted boxd instead: an isolated agent machine with egress `none` and
+a gateway machine on one private network. It writes both machines' flags and
+egress, the gateway machine's firewall, and a `tether.json` whose sandbox binds
+the agent's caps to the agent's address (`peers`). On boxd, `keychain:`
+credentials become files on the gateway machine, and `env:` and `cmd:` are
+refused: `boxd env` reaches every machine you own, the agent included.
+
 ## Running the cage
 
 On an Apple Silicon Mac you need:
@@ -83,6 +91,12 @@ make record                     # or all of it unattended, via VHS
 `up`, `users`, `nono`, `attack`, `adv`, `replay` and `down`. It reads the
 compiled policy from `overnight/run/compiled` unless `CAGE_OUT` says
 otherwise.
+
+On self-hosted boxd, `spike/boxd/lab.sh` does the same from
+`spike/boxd/boxd-policy.json`: `up` (compile, create both machines, fill in
+their addresses, push tether, its config, credentials and firewall, start the
+gateway, mint the agent's cap), `attack`, `replay` and `down`. Set `BOXD` to
+your boxd CLI. `LAB_DUMMY_CREDS=1` pushes placeholder credentials.
 
 ## Results
 
