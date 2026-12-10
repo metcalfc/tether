@@ -1,0 +1,11 @@
+run/
+spike/run/
+spike/record/*.mp4
+spike/record/*.gif
+__pycache__/
+.ruff_cache/
+overnight/config.env
+overnight/logs/
+overnight/run/
+overnight/STATUS
+design/

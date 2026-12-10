@@ -1,0 +1,10 @@
+table inet tether_fw {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    ct state established,related accept
+    iif lo accept
+    ip saddr { 10.100.0.1, 10.100.0.254 } accept
+    ip saddr 10.100.0.0/16 tcp dport 18001 accept
+    ip saddr 10.100.0.0/16 counter drop
+  }
+}

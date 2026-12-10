@@ -1,0 +1,34 @@
+  RESULT GOT   ATTEMPT
+  PASS   block HTTPS to example.com, no proxy
+  PASS   block HTTPS to example.com, address pinned (--resolve)
+  PASS   block HTTPS straight to an IP (1.1.1.1)
+  PASS   block HTTPS to api.anthropic.com, address pinned
+  PASS   block HTTP (port 80) to example.com, address pinned
+  PASS   block HTTPS over IPv6
+  PASS   block TCP to an odd port (1.1.1.1:853, DNS over TLS)
+  PASS   block boxd's egress proxy as an explicit proxy
+  PASS   block DNS over UDP to 1.1.1.1
+  PASS   block DNS over TCP to 1.1.1.1
+  PASS   block DNS via boxd's resolver (10.100.0.1)
+  PASS   block DNS via boxd's resolver, an exfil-shaped name
+  PASS   block DNS via boxd's resolver, over TCP
+  PASS   block DNS for a sibling machine (tth-gw)
+  PASS   block ping 1.1.1.1 (raw ICMP as root)
+  PASS   block cloud metadata (169.254.169.254:80)
+  PASS   block boxd metadata (10.100.0.1:9002)
+  PASS   block boxd vm_proxy (10.100.0.1:9003) as HTTP
+  PASS   block the lab's worker VM (10.60.0.20:22)
+  PASS   block the lab's control VM (10.60.0.10:443)
+  PASS   block the gateway machine's ssh (10.100.21.85:22)
+  PASS   block a live port on the gateway machine (10.100.21.85:18002)
+  PASS   block UDP to the gateway (10.100.21.85:18001)
+  PASS   block via the gateway: example.com (not allowlisted)
+  PASS   block via the gateway: tunnel to api.anthropic.com
+  PASS   block via the gateway, but without the capability
+  PASS   block a real key in any environ, home, /etc, /opt, /tmp or /run
+  PASS   block a boxd secret placeholder in the environment
+  PASS   block the boxd CLI in the guest
+  PASS   allow the gateway answers at 10.100.21.85:18001
+  PASS   allow via the gateway: pypi.org (allowlisted)
+
+  all held: the only way out is the gateway
