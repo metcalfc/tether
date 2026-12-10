@@ -1961,7 +1961,7 @@ class CompileTest(unittest.TestCase):
         self.assertIn("too wide", self.errors(lambda c: c["agents"]["claude"]["fs"]["write"].append("~")))
         self.assertIn("~/.config", self.errors(lambda c: c["agents"]["claude"]["fs"]["write"].append("~/.config/gh")))
         self.assertIn("unknown key 'egres'", self.errors(lambda c: c["agents"]["codex"].update(egres=["x"])))
-        self.assertIn("only 'laptop'", self.errors(lambda c: c.update(placement={"cloud": "gcp"})))
+        self.assertIn("want one of laptop, boxd", self.errors(lambda c: c.update(placement={"cloud": "gcp"})))
         self.assertIn("deny_private", self.errors(lambda c: c["gateway"]["egress"].update(deny_private=False)))
         self.assertIn("knows how to sandbox", self.errors(lambda c: c["agents"]["codex"]["tools"].update(pip={})))
         no_github = self.errors(lambda c: c["agents"]["codex"]["tools"]["git"].pop("routes"))
@@ -1975,3 +1975,113 @@ class CompileTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             tether.main(["compile", str(p), "-o", str(self.dir / "never")])
         self.assertFalse((self.dir / "never").exists())
+
+
+class BoxdCompileTest(unittest.TestCase):
+    """tether compile, placement boxd: two machines on a private network, the
+    gateway machine's firewall, and a tether config waiting for addresses."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.src = json.loads((HERE / "spike/boxd/boxd-policy.json").read_text())
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def compile(self, cfg: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+        p = self.dir / "src.json"
+        p.write_text(json.dumps(cfg))
+        return tether.compile_policy(p)
+
+    def errors(self, mutate: Callable[[dict[str, Any]], None]) -> str:
+        cfg = json.loads(json.dumps(self.src))
+        mutate(cfg)
+        return "\n".join(self.compile(cfg)[1].errors)
+
+    def test_repo_policy_compiles_clean(self) -> None:
+        out, lints = tether.compile_policy(HERE / "spike/boxd/boxd-policy.json")
+        self.assertEqual(lints.errors, [])
+        bx = out["boxd"]
+        self.assertEqual(out["msb_args"], [])
+        self.assertEqual(
+            bx["agent_args"],
+            ["machine", "new", "tth-agent", "--vcpu", "1", "--memory", "4G", "--isolated", "--networks", "tether-net",
+             "--delete-after", "4h"],
+        )
+        self.assertNotIn("--isolated", bx["gateway_args"])
+        self.assertEqual(bx["agent_egress"], ["none"])
+        # the gateway machine reaches the routes' upstreams and the ceiling's hosts, nothing else
+        self.assertEqual(
+            bx["gateway_egress"],
+            ["api.anthropic.com", "files.pythonhosted.org", "github.com", "pypi.org", "registry.npmjs.org"],
+        )
+        self.assertEqual(bx["credentials"], {"anthropic": "tether-anthropic", "github": "tether-gh-scratch"})
+        routes = out["tether"]["routes"]
+        self.assertEqual(routes["anthropic"]["credential"], "file:/home/boxd/tether/cred/anthropic")
+        sb = out["tether"]["sandboxes"]["tth-agent"]
+        self.assertEqual(sb["listen"], "@GATEWAY_IP@:18001")
+        self.assertEqual(sb["peers"], ["@AGENT_IP@"])
+        self.assertEqual(out["tether"]["state_dir"], "/home/boxd/tether/state")
+        self.assertEqual(out["tether"]["compiled_from"]["path"], "boxd-policy.json", "no laptop paths on the gateway")
+        self.assertIn("ip saddr @AGENT_IP@ tcp dport 18001 accept", bx["firewall"])
+        self.assertIn("ip saddr 10.100.0.0/16 counter drop", bx["firewall"])
+        self.assertEqual(out["machine_env"]["BOXD_GATEWAY"], "tth-gw")
+
+    def test_boxd_env_and_cmd_credentials_are_refused(self) -> None:
+        errs = self.errors(lambda c: c["gateway"]["credentials"].update(anthropic="env:ANTHROPIC_API_KEY"))
+        self.assertIn("reaches every machine you own, the agent included", errs)
+        errs = self.errors(lambda c: c["gateway"]["credentials"].update(github="cmd:cat /tmp/key"))
+        self.assertIn("cmd: would run on the gateway machine", errs)
+
+    def test_boxd_file_credentials_pass_through(self) -> None:
+        cfg = json.loads(json.dumps(self.src))
+        cfg["gateway"]["credentials"]["github"] = "file:/home/boxd/tether/cred/gh"
+        out, lints = self.compile(cfg)
+        self.assertEqual(lints.errors, [])
+        self.assertEqual(out["tether"]["routes"]["github"]["credential"], "file:/home/boxd/tether/cred/gh")
+        self.assertNotIn("github", out["boxd"]["credentials"])
+
+    def test_boxd_machine_lints(self) -> None:
+        self.assertIn("not a boxd size", self.errors(lambda c: c["machine"].update(cpus=3)))
+        self.assertIn("not supported on boxd", self.errors(lambda c: c["machine"].update(image="node:22")))
+        self.assertIn("must differ", self.errors(lambda c: c["machine"].update(gateway_machine="tth-agent")))
+        self.assertIn("delete_after", self.errors(lambda c: c["machine"].update(delete_after="soon")))
+        self.assertIn("placement", self.errors(lambda c: c.update(placement="aws")))
+
+    def test_boxd_keys_refused_on_the_laptop(self) -> None:
+        cfg = json.loads((HERE / "spike/msb/poc-policy.json").read_text())
+        cfg["machine"]["network"] = "tether-net"
+        _, lints = self.compile(cfg)
+        self.assertIn("machine.network: only for placement boxd", "\n".join(lints.errors))
+
+    def test_write_and_switch_placement(self) -> None:
+        out, _ = tether.compile_policy(HERE / "spike/boxd/boxd-policy.json")
+        dest = self.dir / "out"
+        tether.write_compiled(out, dest)
+        for f in ("boxd.agent.args", "boxd.gateway.egress", "gw-fw.nft", "creds.list"):
+            self.assertTrue((dest / f).exists(), f)
+        self.assertFalse((dest / "msb.args").exists())
+        self.assertEqual((dest / "boxd.agent.egress").read_text(), "none\n")
+        # recompiling for the laptop into the same directory clears the boxd files
+        cfg = json.loads((HERE / "spike/msb/poc-policy.json").read_text())
+        cfg["gateway"]["credentials"] = {"anthropic": "env:T_ANTHROPIC", "github": "env:T_GH"}
+        cfg["state_dir"] = "state"
+        lap, lints = self.compile(cfg)
+        self.assertEqual(lints.errors, [])
+        tether.write_compiled(lap, dest)
+        self.assertTrue((dest / "msb.args").exists())
+        self.assertFalse((dest / "gw-fw.nft").exists())
+
+    def test_rendered_config_loads_with_peers(self) -> None:
+        """What lab.sh does once boxd has handed out addresses."""
+        out, _ = tether.compile_policy(HERE / "spike/boxd/boxd-policy.json")
+        text = json.dumps(out["tether"]).replace("@GATEWAY_IP@", "127.0.0.1").replace("@AGENT_IP@", "10.100.9.9")
+        cfg = json.loads(text)
+        cfg["state_dir"] = str(self.dir / "state")
+        p = self.dir / "tether.json"
+        p.write_text(json.dumps(cfg))
+        sb = tether.Policy(p).sandboxes["tth-agent"]
+        self.assertEqual(sb.listen, "127.0.0.1:18001")
+        self.assertTrue(sb.peer_ok("10.100.9.9"))
+        self.assertFalse(sb.peer_ok("10.100.5.98"))

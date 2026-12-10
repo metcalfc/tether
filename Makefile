@@ -21,7 +21,7 @@ test:
 
 lint:
 	ruff check --select E,F,W,I,B,UP --line-length 120 tether tests/ spike/msb/*.py
-	shellcheck spike/msb/*.sh spike/msb/guest/*.sh spike/boxd/guest/*.sh spike/msb/kernel/*.sh overnight/*.sh
+	shellcheck spike/msb/*.sh spike/msb/guest/*.sh spike/boxd/*.sh spike/boxd/guest/*.sh spike/msb/kernel/*.sh overnight/*.sh
 
 compile:
 	spike/msb/cage.sh compile
